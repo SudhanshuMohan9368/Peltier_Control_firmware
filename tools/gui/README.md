@@ -32,17 +32,30 @@ Needs `python-can` (in `requirements.txt`) and a USB-CAN adapter. Choose
   dongles, `pcan`, `socketcan`, `gs_usb`, `kvaser`, `vector`; `virtual` for
   testing without hardware).
 - **Channel** — e.g. `COM5` for slcan, `PCAN_USBBUS1` for PCAN, `0` for gs_usb.
-- **Bitrate** — 500000 (firmware fixed). **Device ID** — default `0x701`;
-  enter `0x700` to address the discovery ID.
+- **Bitrate** — 500000 (firmware fixed). **Device ID** — default `0x701`
+  (range `0x701`-`0x70F`); enter `0x700` to address the discovery ID.
+
+Needs firmware **2.1.0** (CAN protocol v2, IDs `0x701`-`0x70F`). For firmware
+**2.2.0** (Beluga IDs `0x6A1`-`0x6A4`) use `peltier_gui2.py`, see below. The GUI sends requests
+to the Device ID and listens for the board's ACK on ID+0x10 (`0x711`) and
+PROCESSED / events on ID+0x20 (`0x721`). On connect it asks for the version
+and prints `Firmware x.y.z  CAN protocol v2`. Older v1 firmware replies on
+the Device ID itself, and the console says so.
 
 The same buttons work: Run/Heat/Stop, `temp`, fan on/off, `invert_on/off`,
-hold mode, and `can_id <id>` (the GUI follows the new ID after the unit
-confirms). Temperatures are polled once a second (whole degrees, 0-254 C,
-read-only), so the graph and CSV get Peltier/board temp, target, mode and
-fan. Not available over CAN, by firmware design: PWM, FSM state detail,
-PID gains/band, autotune, adapt, `save`, `config` — those buttons print
+hold mode, `can_id <id>` (the GUI follows the new ID after the unit
+confirms), **Version** and **Apply reached band**. Once a second the GUI
+reads the board's status (FSM state, mode, fan, target, reached flag,
+Peltier temp) and board temperature (whole degrees). The graph and CSV get
+those. When the board sends `TARGET_REACHED`, the console shows
+`RX EVENT TARGET_REACHED run=.. T=..C target=..C` and the **Reached**
+readout turns `YES`. Not available over CAN, by firmware design: PWM, PID
+gains/band, autotune, adapt, `save`, `config`, `can_stats`. Those print
 "serial-only" in the console; switch to Serial for them. CAN setpoints are
 one byte, so fractional targets are rounded to whole degrees.
+
+Over Serial, the **Reached** readout follows the firmware's
+`TARGET REACHED run=..` line and the `Reached=` field of `status`.
 
 ## What it does
 
@@ -72,3 +85,23 @@ one byte, so fractional targets are rounded to whole degrees.
   `src/main.cpp`'s `loop()` print (`[STATE|MODE] PWM:.. P:..C B:..C
   T:..C Fan:..`). If that format changes, update `STATUS_RE` in
   `peltier_gui.py` to match.
+
+## GUI 2 (`peltier_gui2.py`) - firmware 2.2.0, Beluga IDs
+
+Same GUI and buttons as `peltier_gui.py`, for firmware **2.2.0+**, which
+moved the CAN IDs into the Beluga `0x6Ax` block (next to the miscellaneous
+board `0x6A5`/`0x6B5`):
+
+| | Request | ACK | Response / events |
+|---|---|---|---|
+| Unit 0 (default) | `0x6A1` | `0x6B1` | `0x6C1` |
+| Unit 1 | `0x6A2` | `0x6B2` | `0x6C2` |
+| Discovery | `0x6A0` | `0x6B0` | `0x6C0` |
+
+Device IDs `0x6A1`-`0x6A4` (or `0x6A0` for discovery). Entering a 2.1.0 ID
+(`0x701`...) is refused with a hint to use `peltier_gui.py`. Serial mode is
+identical in both GUIs.
+
+    python peltier_gui2.py
+
+`peltier_gui.py` is unchanged and still talks to 2.1.0 boards.

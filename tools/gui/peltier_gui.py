@@ -6,9 +6,11 @@ Talks to the RP2040 firmware over either transport (pick one in the top bar):
 
   * Serial - plain text commands at 115200 baud (src/serial_cmd.cpp). Full
     feature set: PID/band tuning, autotune, save/config, live PWM + state.
-  * CAN    - 500 kbps frames via python-can (src/can_bus.cpp). The same
-    buttons are translated to CAN commands (run/heat/stop/temp/fan/invert/
-    hold mode/CAN ID) and the temperatures are polled once a second. PID
+  * CAN    - 500 kbps frames via python-can (src/can_bus.cpp), protocol v2:
+    requests on the unit ID (0x701), ACK on ID+0x10 (0x711), PROCESSED /
+    TARGET_REACHED events / heartbeat on ID+0x20 (0x721). The same buttons
+    are translated to CAN commands (run/heat/stop/temp/fan/invert/hold mode/
+    CAN ID/version/reached band) and the status is polled once a second. PID
     tuning, autotune, save and config only exist on serial.
 
 Plots the live temperature stream and can log every sample to CSV.
@@ -48,8 +50,11 @@ MAX_CONSOLE_LINES = 2000
 CAN_BITRATE = 500000
 CAN_ID_DEFAULT = 0x701
 CAN_ID_BROADCAST = 0x700
+CAN_UNIT_ID_MIN, CAN_UNIT_ID_MAX = 0x701, 0x70F
+CAN_ACK_OFFSET, CAN_RSP_OFFSET = 0x10, 0x20
+CAN_PROTOCOL_VERSION = 2
 CAN_INTERFACES = ["slcan", "pcan", "socketcan", "gs_usb", "kvaser", "vector", "virtual"]
-CAN_TX_GAP_S = 0.06            # firmware holds one pending RX frame; don't burst
+CAN_TX_GAP_S = 0.02            # firmware queues 16 requests; a small gap is just politeness
 CAN_POLL_S = 1.0
 CAN_SILENCE_WARN_S = 5.0
 
@@ -64,7 +69,17 @@ CMD_READ_BOARD_TEMP = 0x01F9
 CMD_SET_CAN_ID = 0x01F8
 CMD_SET_POLARITY = 0x01F7
 CMD_SET_HOLD_MODE = 0x01F6
-MSG_REQUEST, MSG_ACK, MSG_PROCESSED, MSG_HEARTBEAT = 0, 1, 2, 3
+CMD_SET_HEARTBEAT = 0x01F5
+CMD_READ_VERSION = 0x01F4
+CMD_READ_STATUS = 0x01F3
+CMD_SET_REACHED_BAND = 0x01F2
+EVT_TARGET_REACHED = 0x0300
+MSG_REQUEST, MSG_ACK, MSG_PROCESSED, MSG_HEARTBEAT, MSG_EVENT = 0, 1, 2, 3, 4
+RESULT_ERROR, RESULT_INVALID = 0xEE, 0xFF
+
+# READ_STATUS / heartbeat status block: [3]=state [4]=flags [5]=runId [6]=target [7]=temp
+STATE_NAMES = {0: "IDLE", 1: "RAMP", 2: "PID", 3: "BANG", 4: "AUTO", 5: "MAN"}
+FLAG_REACHED, FLAG_IN_BAND, FLAG_HEAT, FLAG_FAN_ON, FLAG_FAN_MANUAL = 0x01, 0x02, 0x04, 0x08, 0x10
 
 CMD_NAMES = {
     CMD_HOT_SIDE: "HOT_SIDE", CMD_COOL_SIDE: "COOL_SIDE",
@@ -72,7 +87,9 @@ CMD_NAMES = {
     CMD_FAN_OFF: "FAN_OFF", CMD_PELTIER_OFF: "PELTIER_OFF",
     CMD_READ_TEMPERATURE: "READ_TEMPERATURE", CMD_READ_BOARD_TEMP: "READ_BOARD_TEMP",
     CMD_SET_CAN_ID: "SET_CAN_ID", CMD_SET_POLARITY: "SET_POLARITY",
-    CMD_SET_HOLD_MODE: "SET_HOLD_MODE",
+    CMD_SET_HOLD_MODE: "SET_HOLD_MODE", CMD_SET_HEARTBEAT: "SET_HEARTBEAT",
+    CMD_READ_VERSION: "READ_VERSION", CMD_READ_STATUS: "READ_STATUS",
+    CMD_SET_REACHED_BAND: "SET_REACHED_BAND", EVT_TARGET_REACHED: "TARGET_REACHED",
 }
 
 # "[BANG|COOL] PWM:0 P:23.4C B:25.1C T:20.0C Fan:ON"
@@ -86,6 +103,10 @@ GAINS_RE = re.compile(r"PID:\s*Kp=(-?[\d.]+)\s*Ki=(-?[\d.]+)\s*Kd=(-?[\d.]+)")
 AUTOTUNE_GAINS_RE = re.compile(
     r"New PID gains -> Kp=(-?[\d.]+)\s*Ki=(-?[\d.]+)\s*Kd=(-?[\d.]+)"
 )
+# "TARGET REACHED run=3 T=5.9C target=4.0C" (serial, firmware 2.1+)
+REACHED_RE = re.compile(r"TARGET REACHED run=(\d+)")
+# "status" reply: "... Run=3 Reached=YES InBand=NO"
+REACHED_STATUS_RE = re.compile(r"Reached=(YES|NO)")
 # "Hysteresis band=1.00C  Adaptive tuning=ON"
 BAND_RE = re.compile(r"Hysteresis band=(-?[\d.]+)C")
 # "Adaptive: hysteresis band 1.00C -> 1.10C (...)"
@@ -145,10 +166,11 @@ class CanWorker:
     """Same interface as SerialWorker, but speaks the firmware's CAN protocol.
 
     The GUI keeps sending the serial-style text commands ("run 20", "stop",
-    ...); send() translates the ones that exist on CAN into frames. Reads
-    arrive as PROCESSED replies, so a poll thread asks for the Peltier and
-    board temperature once a second and pushes a synthesized status sample
-    onto the queue. PWM/state-machine detail is not exposed over CAN.
+    ...); send() translates the ones that exist on CAN into frames. A poll
+    thread asks for READ_STATUS (state, mode, fan, target, reached, Peltier
+    temp) and READ_BOARD_TEMP once a second and pushes a synthesized status
+    sample onto the queue. TARGET_REACHED events are shown as they arrive.
+    PWM is not exposed over CAN.
     """
 
     def __init__(self, line_queue):
@@ -163,12 +185,20 @@ class CanWorker:
         self._last_rx = 0.0
         self._warned_silent = False
         self._pending_new_id = None
+        self._warned_v1 = False
         self._reset_state()
 
     def _reset_state(self):
         self.temp_p = float("nan")
         self.temp_b = float("nan")
         self.state, self.mode, self.target, self.fan = "?", "-", "--", "-"
+        self.reached = "-"
+
+    def _reply_ids(self):
+        """(ACK ids, response ids) this GUI listens to: the unit's and the discovery ID's."""
+        acks = {self.dev_id + CAN_ACK_OFFSET, CAN_ID_BROADCAST + CAN_ACK_OFFSET}
+        rsps = {self.dev_id + CAN_RSP_OFFSET, CAN_ID_BROADCAST + CAN_RSP_OFFSET}
+        return acks, rsps
 
     def connect(self, interface, channel, bitrate, dev_id):
         if can is None:
@@ -181,6 +211,7 @@ class CanWorker:
         self._reset_state()
         self._last_rx = time.monotonic()
         self._warned_silent = False
+        self._warned_v1 = False
         self._stop.clear()
         self._threads = [
             threading.Thread(target=self._rx_loop, daemon=True),
@@ -188,6 +219,8 @@ class CanWorker:
         ]
         for t in self._threads:
             t.start()
+        if dev_id != CAN_ID_BROADCAST:
+            self._tx(CMD_READ_VERSION)
 
     def disconnect(self):
         self._stop.set()
@@ -255,16 +288,29 @@ class CanWorker:
                 self._tx(CMD_SET_POLARITY, 1)
             elif name == "invert_off":
                 self._tx(CMD_SET_POLARITY, 0)
+            elif name == "heartbeat_on":
+                self._tx(CMD_SET_HEARTBEAT, 1)
+            elif name == "heartbeat_off":
+                self._tx(CMD_SET_HEARTBEAT, 0)
             elif name == "hold_bangbang":
                 self._tx(CMD_SET_HOLD_MODE, 0)
             elif name == "hold_pid":
                 self._tx(CMD_SET_HOLD_MODE, 1)
             elif name == "can_id":
                 new_id = int(args[0], 0) if args else -1
-                if not 0x001 <= new_id <= 0x7FF:
-                    raise ValueError("can_id: expected 0x001-0x7FF")
+                if not CAN_UNIT_ID_MIN <= new_id <= CAN_UNIT_ID_MAX:
+                    raise ValueError("can_id: expected 0x701-0x70F (0x710-0x72F are reply IDs)")
                 self._pending_new_id = new_id
                 self._tx(CMD_SET_CAN_ID, 0, new_id & 0xFF, new_id >> 8)
+            elif name == "version":
+                self._tx(CMD_READ_VERSION)
+            elif name == "reached_band":
+                if not args:
+                    raise ValueError("reached_band: missing value")
+                tenths = int(round(float(args[0]) * 10))
+                if not 1 <= tenths <= 100:
+                    raise ValueError("reached_band: expected 0.1-10.0 C")
+                self._tx(CMD_SET_REACHED_BAND, tenths)
             elif name == "status":
                 self._poll_now.set()
             else:
@@ -286,36 +332,73 @@ class CanWorker:
             if (msg is None or msg.is_extended_id or msg.is_error_frame
                     or len(msg.data) < 8):
                 continue
-            if msg.arbitration_id not in (self.dev_id, CAN_ID_BROADCAST):
-                continue
-            self._handle_rx(msg)
+            acks, rsps = self._reply_ids()
+            aid = msg.arbitration_id
+            if aid in acks or aid in rsps:
+                self._handle_rx(msg, aid in acks)
+            elif aid == self.dev_id and msg.data[2] in (MSG_ACK, MSG_PROCESSED) and not self._warned_v1:
+                # Protocol v1 firmware answers on the request ID itself.
+                self._warned_v1 = True
+                self._note(f"[CAN] board replies on 0x{aid:X}: it runs CAN protocol v1 firmware. "
+                           "This GUI speaks v2 (replies on ID+0x10 / ID+0x20) - flash firmware 2.1.0+")
 
-    def _handle_rx(self, msg):
+    def _apply_status(self, d):
+        state, flags, run_id, target, temp = d[3], d[4], d[5], d[6], d[7]
+        self.state = STATE_NAMES.get(state, f"?{state}")
+        self.mode = "HEAT" if flags & FLAG_HEAT else "COOL"
+        self.fan = ("ON" if flags & FLAG_FAN_ON else "OFF") + (" (man)" if flags & FLAG_FAN_MANUAL else "")
+        self.target = "--" if target == RESULT_INVALID else str(target)
+        self.temp_p = float("nan") if temp == RESULT_INVALID else float(temp)
+        if state in (1, 2, 3):
+            self.reached = (f"YES (run {run_id})" if flags & FLAG_REACHED
+                            else f"no (run {run_id})")
+        else:
+            self.reached = "-"
+
+    def _handle_rx(self, msg, is_ack_id):
         d = msg.data
         cmd, typ, param = d[0] | (d[1] << 8), d[2], d[7]
-        if typ not in (MSG_ACK, MSG_PROCESSED, MSG_HEARTBEAT):
+        if is_ack_id and typ != MSG_ACK:
+            return
+        if not is_ack_id and typ not in (MSG_PROCESSED, MSG_HEARTBEAT, MSG_EVENT):
             return
         self._last_rx = time.monotonic()
         self._warned_silent = False
         if typ == MSG_HEARTBEAT:
+            self._apply_status(d)
+            return
+        if typ == MSG_EVENT:
+            if cmd == EVT_TARGET_REACHED:
+                self.reached = f"YES (run {d[5]})"
+                self._note(f"RX EVENT TARGET_REACHED run={d[5]} T={param}C target={d[3]}C")
+                self.line_queue.put(("reached", self.reached))
+            else:
+                self._note(f"RX EVENT 0x{cmd:04X}")
             return
         name = CMD_NAMES.get(cmd, f"0x{cmd:04X}")
-        is_read = cmd in (CMD_READ_TEMPERATURE, CMD_READ_BOARD_TEMP)
+        is_read = cmd in (CMD_READ_TEMPERATURE, CMD_READ_BOARD_TEMP, CMD_READ_STATUS)
         if typ == MSG_ACK:
             if not is_read:
                 self._note(f"RX ACK {name}")
             return
 
-        temp = float("nan") if param == 0xFF else float(param)
-        if cmd == CMD_READ_TEMPERATURE:
+        temp = float("nan") if param == RESULT_INVALID else float(param)
+        if cmd == CMD_READ_STATUS:
+            self._apply_status(d)
+        elif cmd == CMD_READ_TEMPERATURE:
             self.temp_p = temp
         elif cmd == CMD_READ_BOARD_TEMP:
             self.temp_b = temp
-        elif param == 0xEE:
+        elif param == RESULT_ERROR:
             self._note(f"RX PROCESSED {name} -> rejected (0xEE)")
+        elif cmd == CMD_READ_VERSION:
+            self._note(f"Firmware {d[3]}.{d[4]}.{d[5]}  CAN protocol v{param}")
+            if param != CAN_PROTOCOL_VERSION:
+                self._note(f"[CAN] protocol mismatch: board v{param}, GUI v{CAN_PROTOCOL_VERSION}")
         else:
             self._apply_processed(cmd, param)
-            self._note(f"RX PROCESSED {name} param={param}")
+            extra = f" run={d[5]}" if cmd in (CMD_COOL_SIDE, CMD_HOT_SIDE, CMD_SET_TEMPERATURE) else ""
+            self._note(f"RX PROCESSED {name} param={param}{extra}")
 
     def _apply_processed(self, cmd, param):
         if cmd in (CMD_COOL_SIDE, CMD_HOT_SIDE):
@@ -325,7 +408,7 @@ class CanWorker:
         elif cmd == CMD_SET_TEMPERATURE:
             self.target = str(param)
         elif cmd == CMD_PELTIER_OFF:
-            self.state, self.target = "IDLE", "--"
+            self.state, self.target, self.reached = "IDLE", "--", "-"
         elif cmd == CMD_FAN_ON:
             self.fan = "ON"
         elif cmd == CMD_FAN_OFF:
@@ -344,16 +427,18 @@ class CanWorker:
     def _poll_loop(self):
         while not self._stop.is_set():
             try:
-                self._tx(CMD_READ_TEMPERATURE)
-                self._stop.wait(0.15)
-                self._tx(CMD_READ_BOARD_TEMP)
-                self._stop.wait(0.15)
+                if self.dev_id != CAN_ID_BROADCAST:     # nothing but config answers on 0x700
+                    self._tx(CMD_READ_STATUS)
+                    self._stop.wait(0.15)
+                    self._tx(CMD_READ_BOARD_TEMP)
+                    self._stop.wait(0.15)
             except Exception as exc:
                 self._fail(exc)
                 return
             self.line_queue.put(("status", (
                 self.state, self.mode, "-", self._fmt(self.temp_p),
                 self._fmt(self.temp_b), self.target, self.fan)))
+            self.line_queue.put(("reached", self.reached))
             silent = time.monotonic() - self._last_rx
             if silent > CAN_SILENCE_WARN_S and not self._warned_silent:
                 self._warned_silent = True
@@ -387,7 +472,7 @@ class PeltierGUI:
 
         self.latest = {
             "state": "-", "mode": "-", "pwm": "-",
-            "p": "-", "b": "-", "target": "-", "fan": "-",
+            "p": "-", "b": "-", "target": "-", "fan": "-", "reached": "-",
         }
 
         self._build_layout()
@@ -426,6 +511,7 @@ class PeltierGUI:
                                             values=CAN_INTERFACES)
         self.can_iface_combo.set("slcan")
         self.can_iface_combo.pack(side=tk.LEFT, padx=(4, 8))
+        self.can_iface_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_can_iface_change())
         ttk.Label(self.can_frame, text="Channel:").pack(side=tk.LEFT)
         self.can_channel_combo = ttk.Combobox(self.can_frame, width=12)
         self.can_channel_combo.pack(side=tk.LEFT, padx=(4, 8))
@@ -479,7 +565,7 @@ class PeltierGUI:
         fields = [
             ("state", "State"), ("mode", "Mode"), ("pwm", "PWM"),
             ("p", "Peltier degC"), ("b", "Board degC"),
-            ("target", "Target degC"), ("fan", "Fan"),
+            ("target", "Target degC"), ("fan", "Fan"), ("reached", "Reached"),
         ]
         for i, (key, label) in enumerate(fields):
             ttk.Label(box, text=label + ":").grid(row=i, column=0, sticky="w")
@@ -513,6 +599,12 @@ class PeltierGUI:
         ttk.Button(row3, text="Status", command=lambda: self._send("status")).pack(side=tk.LEFT, padx=2)
         ttk.Button(row3, text="Config", command=lambda: self._send("config")).pack(side=tk.LEFT, padx=2)
         ttk.Button(row3, text="Save to flash", command=lambda: self._send("save")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row3, text="Version", command=lambda: self._send("version")).pack(side=tk.LEFT, padx=2)
+
+        self.reached_band_entry = self._labeled_entry(box, "Reached band C:", "2.0", row=4)
+        ttk.Button(box, text="Apply reached band", command=lambda: self._send(
+            f"reached_band {self._entry_val(self.reached_band_entry)}")).grid(
+            row=5, column=0, columnspan=2, pady=(2, 0), sticky="w")
 
     def _build_tuning_controls(self, parent):
         box = ttk.LabelFrame(parent, text="PID / hold tuning", padding=8)
@@ -611,6 +703,11 @@ class PeltierGUI:
             messagebox.showwarning("Not connected", f"Connect ({self.transport_var.get()}) first.")
             return
         self._append_console(f"> {text}")
+        word = text.strip().lower().split()[0] if text.strip() else ""
+        if word in ("run", "heat", "temp"):
+            self.readout_vars["reached"].set("no (waiting)")
+        elif word == "stop":
+            self.readout_vars["reached"].set("-")
         self.worker.send(text)
 
     def _send_raw(self):
@@ -629,6 +726,12 @@ class PeltierGUI:
         if ports and not self.can_channel_combo.get():
             self.can_channel_combo.set(ports[0])
 
+    def _on_can_iface_change(self):
+        """Pre-fill the channel that belongs to the chosen backend (you can still edit it)."""
+        default = {"socketcan": "can0", "gs_usb": "0", "pcan": "PCAN_USBBUS1"}.get(self.can_iface_combo.get())
+        if default:
+            self.can_channel_combo.set(default)
+
     def _on_transport_change(self):
         for frame in (self.serial_frame, self.can_frame):
             frame.pack_forget()
@@ -639,7 +742,7 @@ class PeltierGUI:
             dev_id = int(self.can_id_var.get().strip(), 0)
         except ValueError:
             return
-        if 0x001 <= dev_id <= 0x7FF:
+        if dev_id == CAN_ID_BROADCAST or CAN_UNIT_ID_MIN <= dev_id <= CAN_UNIT_ID_MAX:
             self.can_worker.dev_id = dev_id
 
     def _set_connected_ui(self, label):
@@ -664,8 +767,8 @@ class PeltierGUI:
             try:
                 bitrate = int(self.can_bitrate_entry.get().strip())
                 dev_id = int(self.can_id_var.get().strip(), 0)
-                if not 0x001 <= dev_id <= 0x7FF:
-                    raise ValueError("Device ID must be 0x001-0x7FF")
+                if not (dev_id == CAN_ID_BROADCAST or CAN_UNIT_ID_MIN <= dev_id <= CAN_UNIT_ID_MAX):
+                    raise ValueError("Device ID must be 0x701-0x70F (or 0x700 for discovery)")
             except ValueError as exc:
                 messagebox.showwarning("Bad CAN settings", str(exc))
                 return
@@ -759,6 +862,8 @@ class PeltierGUI:
                     self._update_status(*payload)
                 elif kind == "can_id":
                     self.can_id_var.set(payload)
+                elif kind == "reached":
+                    self.readout_vars["reached"].set(payload)
                 else:
                     self._handle_line(payload)
         except queue.Empty:
@@ -772,6 +877,14 @@ class PeltierGUI:
         if m:
             self._update_status(*m.groups())
             return
+
+        m = REACHED_RE.search(line)
+        if m:
+            self.readout_vars["reached"].set(f"YES (run {m.group(1)})")
+            return
+        m = REACHED_STATUS_RE.search(line)
+        if m:
+            self.readout_vars["reached"].set("YES" if m.group(1) == "YES" else "no")
 
         m = AUTOTUNE_GAINS_RE.search(line) or GAINS_RE.search(line)
         if m:

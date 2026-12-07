@@ -8,10 +8,16 @@
 #define Q1_IN         13
 #define Q2_INH        10
 #define Q2_IN         11
-#define FAN_PIN       17
+#define FAN1_PIN      16   // board rev 3: two fan MOSFET drivers (low-side)
+#define FAN2_PIN      17
+// Fan soft-start (see fans.h): each fan ramps 0->full over FAN_RAMP_MS, FAN2
+// starting FAN_GAP_MS after FAN1 reaches full. The Peltier waits for this.
+constexpr int           FAN_COUNT   = 2;
+constexpr unsigned long FAN_RAMP_MS = 1500;
+constexpr unsigned long FAN_GAP_MS  = 500;
 #define LED_BLUE      25
 #define LED_RED       24
-#define TEMP_PELTIER  A0
+#define TEMP_PELTIER  A0   // ADC0 = GP26 (new boards; old board used A2 / GP28)
 #define TEMP_BOARD    A1
 #define CAN_STBY_PIN   4
 
@@ -23,8 +29,8 @@ constexpr float NTC_PULLUP        = 10400.0f;
 constexpr int   ADC_MAX           = 4095;
 constexpr float PELTIER_R_NOMINAL = 100000.0f;
 constexpr float PELTIER_BETA      = 3950.0f;
-constexpr float BOARD_R_NOMINAL   = 10000.0f;
-constexpr float BOARD_BETA        = 3950.0f;
+constexpr float BOARD_R_NOMINAL   = 100000.0f;  // TDK NTCG164LH104HT1 (100k)
+constexpr float BOARD_BETA        = 4485.0f;    // B25/50
 
 // ============================================================
 // TEMPERATURE SIGNAL FILTER
@@ -45,7 +51,7 @@ constexpr float TEMP_FILTER_ALPHA = 0.1f;
 // PWM / RAMP
 // ============================================================
 constexpr int PWM_START     = 40;
-constexpr int PWM_MAX_VAL   = 250;
+constexpr int PWM_MAX_VAL   = 255;   // full duty = full supply voltage
 constexpr int PWM_RAMP_STEP = 20;
 constexpr int PWM_RAMP_MS   = 1000;
 
@@ -164,41 +170,20 @@ constexpr uint8_t  CAN_RX_PIN  = 3;
 constexpr uint32_t CAN_BITRATE = 500000UL;
 constexpr uint32_t CAN_SYSCLK  = F_CPU;
 
-constexpr unsigned long CAN_TX_GAP = 20;
+// Protocol: IDs (request / ACK +0x10 / response +0x20, discovery 0x6A0),
+// command codes, message types, status block, events, versions.
+#include "can_protocol.h"
 
-// Fixed discovery/broadcast CAN ID — every unit always listens on this ID
-// in addition to its own cfg.canId, regardless of how cfg.canId is set.
-// Solves the chicken-and-egg problem of reconfiguring a deployed unit's
-// CAN ID without already knowing it. ONLY config commands (CMD_SET_CAN_ID /
-// CMD_SET_POLARITY) are honored when addressed to this ID — everything else
-// is ignored here so a discovery frame can't accidentally trigger a
-// COOL/HEAT run on every unit sharing the bus.
-constexpr uint32_t CAN_ID_BROADCAST = 0x700;
+// Software queues between the can2040 driver and the main loop. RX is
+// filled by the CAN interrupt (only frames addressed to this unit), TX is
+// drained into can2040's own 4-frame queue whenever it has room. Both must
+// be powers of two.
+constexpr uint8_t CAN_RX_QUEUE_LEN = 16;
+constexpr uint8_t CAN_TX_QUEUE_LEN = 16;
 
-// CAN payload command IDs
-constexpr uint16_t CMD_COOL_SIDE        = 0x0201;
-constexpr uint16_t CMD_HOT_SIDE         = 0x0200;
-constexpr uint16_t CMD_SET_TEMPERATURE  = 0x01FE;
-constexpr uint16_t CMD_FAN_ON           = 0x01FD;
-constexpr uint16_t CMD_FAN_OFF          = 0x01FC;
-constexpr uint16_t CMD_PELTIER_OFF      = 0x01FB;
-constexpr uint16_t CMD_READ_TEMPERATURE = 0x01FA;
-constexpr uint16_t CMD_READ_BOARD_TEMP  = 0x01F9;
-// Config commands, usable via cfg.canId or CAN_ID_BROADCAST.
-// CMD_SET_CAN_ID payload: data[3..4] = new ID, little-endian (11-bit, 0x001-0x7FF)
-// CMD_SET_POLARITY payload: data[7] (param) = 0 normal / nonzero inverted
-constexpr uint16_t CMD_SET_CAN_ID       = 0x01F8;
-constexpr uint16_t CMD_SET_POLARITY     = 0x01F7;
-// CMD_SET_HOLD_MODE payload: data[7] (param) = 0 bang-bang / nonzero PID.
-// Mirrors serial hold_bangbang/hold_pid — sets cfg.useBangBangHold only,
-// takes effect on the next run/heat. Honored on cfg.canId only (NOT the
-// broadcast ID). PROCESSED param echoes the resulting mode (0/1).
-constexpr uint16_t CMD_SET_HOLD_MODE    = 0x01F6;
-
-constexpr uint8_t MSG_REQUEST   = 0x00;
-constexpr uint8_t MSG_ACK       = 0x01;
-constexpr uint8_t MSG_PROCESSED = 0x02;
-constexpr uint8_t MSG_HEARTBEAT = 0x03;
+// Periodic HEARTBEAT frame (1 Hz, response ID, carries the status block).
+// Off by default: the bus carries only replies and events.
+constexpr bool CAN_HEARTBEAT_ENABLED = false;
 
 // ============================================================
 // PERSISTENT CONFIG (flash-emulated EEPROM)
@@ -220,5 +205,5 @@ constexpr uint8_t MSG_HEARTBEAT = 0x03;
 // deliberate CAN ID / polarity after updating.
 // ============================================================
 constexpr uint32_t CONFIG_MAGIC   = 0xC0FFEE04;
-constexpr uint32_t DEFAULT_CAN_ID = 0x701;
+constexpr uint32_t DEFAULT_CAN_ID = 0x6A1;   // must satisfy canUnitIdValid() (0x6A1-0x6A4)
 constexpr int      EEPROM_SIZE    = 64;   // bytes reserved in flash

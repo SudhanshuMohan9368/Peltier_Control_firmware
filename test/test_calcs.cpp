@@ -6,6 +6,8 @@
 #include "types.h"
 #include "autotune_math.h"
 #include "adaptive.h"
+#include "can_protocol.h"
+#include "reached_math.h"
 
 void setUp() {}
 void tearDown() {}
@@ -122,6 +124,111 @@ void test_adapt_band_clamps_to_min() {
   TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.3f, band);
 }
 
+// --- can_protocol.h: v2 ID scheme ---
+
+void test_can_reply_ids_offsets() {
+  TEST_ASSERT_EQUAL_HEX32(0x6B1, canAckId(0x6A1));
+  TEST_ASSERT_EQUAL_HEX32(0x6C1, canRspId(0x6A1));
+  TEST_ASSERT_EQUAL_HEX32(0x6B2, canAckId(0x6A2));
+  TEST_ASSERT_EQUAL_HEX32(0x6C2, canRspId(0x6A2));
+  TEST_ASSERT_EQUAL_HEX32(0x6B0, canAckId(CAN_ID_BROADCAST));
+  TEST_ASSERT_EQUAL_HEX32(0x6C0, canRspId(CAN_ID_BROADCAST));
+}
+
+void test_can_unit_id_range() {
+  TEST_ASSERT_FALSE(canUnitIdValid(0x6A0));   // discovery
+  TEST_ASSERT_TRUE(canUnitIdValid(0x6A1));
+  TEST_ASSERT_TRUE(canUnitIdValid(0x6A4));
+  TEST_ASSERT_FALSE(canUnitIdValid(0x6A5));   // miscellaneous board
+  TEST_ASSERT_FALSE(canUnitIdValid(0x6A7));   // heater
+  TEST_ASSERT_FALSE(canUnitIdValid(0x6B1));   // reply IDs
+  TEST_ASSERT_FALSE(canUnitIdValid(0x6C1));
+  TEST_ASSERT_FALSE(canUnitIdValid(0x701));   // 2.1.0 IDs are no longer valid
+  TEST_ASSERT_FALSE(canUnitIdValid(0x001));
+}
+
+void test_can_ids_clear_of_other_beluga_boards() {
+  // Nothing a Peltier unit transmits or listens on may be a Beluga
+  // miscellaneous-board (0x6A5 / 0x6B5) or heater (0x6A7 / 0x6B7) ID.
+  const uint32_t others[] = {0x6A5, 0x6B5, 0x6A7, 0x6B7};
+  for (uint32_t u = CAN_ID_BROADCAST; u <= CAN_UNIT_ID_MAX; u++) {
+    for (uint32_t o : others) {
+      TEST_ASSERT_NOT_EQUAL(o, u);
+      TEST_ASSERT_NOT_EQUAL(o, canAckId(u));
+      TEST_ASSERT_NOT_EQUAL(o, canRspId(u));
+    }
+  }
+}
+
+void test_can_legacy_id_migration() {
+  TEST_ASSERT_EQUAL_HEX32(0x6A1, canMigrateLegacyId(0x701));
+  TEST_ASSERT_EQUAL_HEX32(0x6A2, canMigrateLegacyId(0x702));
+  TEST_ASSERT_EQUAL_HEX32(0x6A4, canMigrateLegacyId(0x704));
+  TEST_ASSERT_EQUAL_HEX32(0, canMigrateLegacyId(0x705));   // no slot left -> default
+  TEST_ASSERT_EQUAL_HEX32(0, canMigrateLegacyId(0x700));
+  TEST_ASSERT_EQUAL_HEX32(0, canMigrateLegacyId(0x123));
+  TEST_ASSERT_TRUE(canUnitIdValid(canMigrateLegacyId(0x702)));
+}
+
+void test_can_no_unit_reply_collides_with_a_request() {
+  // No unit's ACK/response ID may equal any unit's request ID or discovery.
+  for (uint32_t a = CAN_UNIT_ID_MIN; a <= CAN_UNIT_ID_MAX; a++) {
+    for (uint32_t b = CAN_UNIT_ID_MIN; b <= CAN_UNIT_ID_MAX; b++) {
+      TEST_ASSERT_NOT_EQUAL(b, canAckId(a));
+      TEST_ASSERT_NOT_EQUAL(b, canRspId(a));
+      if (a != b) TEST_ASSERT_NOT_EQUAL(canAckId(b), canRspId(a));
+    }
+    TEST_ASSERT_NOT_EQUAL(CAN_ID_BROADCAST, canAckId(a));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(0x7FF, canRspId(a));
+  }
+}
+
+// --- reached_math.h: target-reached band + dwell ---
+
+void test_reached_band_cool_and_heat() {
+  TEST_ASSERT_TRUE(inReachedBand(false, 6.0f, 4.0f, 2.0f));    // COOL: <= target+band
+  TEST_ASSERT_FALSE(inReachedBand(false, 6.1f, 4.0f, 2.0f));
+  TEST_ASSERT_TRUE(inReachedBand(false, 1.0f, 4.0f, 2.0f));    // colder than target counts
+  TEST_ASSERT_TRUE(inReachedBand(true, 58.0f, 60.0f, 2.0f));   // HEAT: >= target-band
+  TEST_ASSERT_FALSE(inReachedBand(true, 57.9f, 60.0f, 2.0f));
+  TEST_ASSERT_FALSE(inReachedBand(false, -999.0f, 4.0f, 2.0f)); // invalid reading never counts
+}
+
+void test_reached_needs_full_dwell() {
+  ReachedDetector d;
+  TEST_ASSERT_FALSE(d.update(true, 1000, 2000));
+  TEST_ASSERT_FALSE(d.update(true, 2999, 2000));
+  TEST_ASSERT_TRUE(d.update(true, 3000, 2000));
+  TEST_ASSERT_TRUE(d.latched);
+}
+
+void test_reached_restarts_dwell_when_leaving_band() {
+  ReachedDetector d;
+  d.update(true, 0, 2000);
+  d.update(false, 1500, 2000);                 // noise spike out of band
+  TEST_ASSERT_FALSE(d.update(true, 1600, 2000));
+  TEST_ASSERT_FALSE(d.update(true, 3500, 2000));
+  TEST_ASSERT_TRUE(d.update(true, 3600, 2000));
+}
+
+void test_reached_fires_once_and_latches() {
+  ReachedDetector d;
+  d.update(true, 0, 2000);
+  TEST_ASSERT_TRUE(d.update(true, 2000, 2000));
+  TEST_ASSERT_FALSE(d.update(true, 5000, 2000));   // no second event
+  TEST_ASSERT_FALSE(d.update(false, 6000, 2000));  // leaving the band does not un-reach
+  TEST_ASSERT_TRUE(d.latched);
+  d.reset();
+  TEST_ASSERT_FALSE(d.latched);
+}
+
+void test_reached_survives_millis_wrap() {
+  ReachedDetector d;
+  d.update(true, 0xFFFFFF00UL, 2000);
+  TEST_ASSERT_FALSE(d.update(true, 0x00000100UL, 2000));   // 512 ms later
+  TEST_ASSERT_TRUE(d.update(true, 0x00000800UL, 2000));    // 2304 ms later
+}
+
 int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_ntc_at_r_nominal_reads_25c);
@@ -141,5 +248,15 @@ int main(int argc, char **argv) {
   RUN_TEST(test_adapt_band_holds_in_dead_zone);
   RUN_TEST(test_adapt_band_clamps_to_max);
   RUN_TEST(test_adapt_band_clamps_to_min);
+  RUN_TEST(test_can_reply_ids_offsets);
+  RUN_TEST(test_can_unit_id_range);
+  RUN_TEST(test_can_ids_clear_of_other_beluga_boards);
+  RUN_TEST(test_can_legacy_id_migration);
+  RUN_TEST(test_can_no_unit_reply_collides_with_a_request);
+  RUN_TEST(test_reached_band_cool_and_heat);
+  RUN_TEST(test_reached_needs_full_dwell);
+  RUN_TEST(test_reached_restarts_dwell_when_leaving_band);
+  RUN_TEST(test_reached_fires_once_and_latches);
+  RUN_TEST(test_reached_survives_millis_wrap);
   return UNITY_END();
 }

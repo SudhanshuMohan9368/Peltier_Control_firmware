@@ -33,8 +33,11 @@ pio device monitor -b 115200
 
 ```
 include/
-  config.h        — pins, PWM/ramp/PID constants, CAN bitrate/pins/command IDs,
-                    autotune + adaptive-tuning constants
+  config.h        — pins, PWM/ramp/PID constants, CAN bitrate/pins/queue sizes,
+                    autotune + adaptive-tuning constants (includes can_protocol.h)
+  can_protocol.h  — CAN protocol v2: IDs (+0x10 ACK / +0x20 response), command
+                    codes, status block, events, versions (pure, native-testable)
+  reached_math.h  — target-reached band + 2 s dwell detector (pure, native-testable)
   types.h         — State/Mode enums, Config struct, stateName()/modeName() helpers
   ntc_math.h      — pure Steinhart-Hart conversion (no Arduino dep, native-testable)
   ntc.h           — readTemp() declaration (ADC sampling + ntc_math.h)
@@ -44,7 +47,7 @@ include/
   bridge.h        — disableBridge() / applyPWM()
   control.h       — startRun/stopRun, PID, ramp, bang-bang hold, PID autotune
   storage.h       — loadConfig()/saveConfig() (flash EEPROM)
-  can_bus.h       — CAN transport globals, canInit(), handleCANMessage()
+  can_bus.h       — CAN transport globals, canInit(), canService(), counters
   serial_cmd.h    — checkSerial()
 
 src/
@@ -54,11 +57,11 @@ src/
 
 test/
   test_calcs.cpp — native Unity tests: ntc_math.h, types.h helpers,
-                   autotune_math.h, adaptive.h
+                   autotune_math.h, adaptive.h, can_protocol.h, reached_math.h
 ```
 
 `state.h`/`state.cpp` hold FSM, temperature, fan, and `cfg` — CAN-transport
-globals (`canBus`, `canMsgPending`, `lastHeartbeat`, etc.) live in
+globals (`canBus`, the RX/TX queues, counters, `lastHeartbeat`, etc.) live in
 `can_bus.h`/`can_bus.cpp` instead, since they're specific to the ACAN2040
 driver rather than the controller's own state.
 
@@ -121,7 +124,7 @@ see [COMMANDS.md](COMMANDS.md).
 
 | Command          | Effect                                                        |
 |-------------------|----------------------------------------------------------------|
-| `can_id <id>`     | Set CAN ID in RAM. Accepts decimal or `0x`-hex, range 0x001-0x7FF |
+| `can_id <id>`     | Set CAN ID in RAM. Accepts decimal or `0x`-hex, range 0x6A1-0x6A4 |
 | `invert_on`       | Swap COOL/HEAT H-bridge polarity (RAM only)                   |
 | `invert_off`      | Restore normal H-bridge polarity (RAM only)                   |
 | `hold_bangbang`   | Use bang-bang (hysteresis) hold once ramp reaches target       |
@@ -134,7 +137,7 @@ see [COMMANDS.md](COMMANDS.md).
 | `save`            | Persist current config to flash                               |
 | `config`          | Print current (in-RAM) CAN ID, polarity, hold mode, PID gains, band |
 
-Defaults on first boot / blank flash: CAN ID `0x701`, polarity NORMAL,
+Defaults on first boot / blank flash: CAN ID `0x6A1`, polarity NORMAL,
 hold **PID**, Kp=30 Ki=1.0 Kd=0, hysteresis band 1.0C, adaptive tuning ON.
 
 **Config struct versioning:** `CONFIG_MAGIC` was bumped
@@ -239,29 +242,33 @@ time it adjusts. `adapt_off` freezes the band at its current value;
 `adapt_reset` puts it back to the 1.0C default. Like everything else here,
 adjustments are RAM-only until `save`.
 
-## Runtime config over CAN
+## CAN (protocol v2)
 
-Every unit also always listens on a fixed **discovery/broadcast CAN ID
-`0x700`**, in addition to its own (possibly-changed) `cfg.canId` — this
-solves the chicken-and-egg problem of reconfiguring a unit's ID without
-already knowing it. Only the two config commands below are honored on
-`0x700`; anything else sent there is ignored, so a discovery frame can't
-accidentally trigger a COOL/HEAT run on every unit sharing the bus. Both
-commands also work when sent to a unit's normal `cfg.canId`.
+Each unit uses three IDs, and every ID has exactly one transmitter:
+requests to `cfg.canId` (`0x6A1`), ACK from the board on `cfg.canId +
+0x10` (`0x6B1`), and PROCESSED replies, the `TARGET_REACHED` event and
+the optional heartbeat on `cfg.canId + 0x20` (`0x6C1`). The second unit is
+`0x6A2` / `0x6B2` / `0x6C2`. Unit IDs are limited to `0x6A1`-`0x6A4`.
 
-| Command (cmd ID)          | Payload                                              | Effect |
-|----------------------------|-------------------------------------------------------|--------|
-| `CMD_SET_CAN_ID` (0x01F8)  | `data[3..4]` = new ID, little-endian (0x001-0x7FF)     | Sets `cfg.canId` in RAM. ACK/PROCESSED reply is sent on the *old* ID first, then the ID is applied. |
-| `CMD_SET_POLARITY` (0x01F7)| `data[7]` (param) = 0 normal / nonzero inverted        | Sets `cfg.polarityInverted` in RAM. |
+- **Target reached event:** once a run's Peltier temperature has been
+  within the reached band (default 2.0 C) for 2 s, the board sends one
+  `TARGET_REACHED` frame. The host can wait for it instead of polling.
+  The result is also latched in `CMD_READ_STATUS`.
+- **Robust receive:** the CAN interrupt keeps only frames addressed to
+  this unit and queues 16 of them. Other devices' traffic can no longer
+  overwrite a pending request. Replies are queued too, so no `delay()` in
+  the CAN path stalls the control loop.
+- **Retry-safe:** a repeated cool/heat with the same target doesn't
+  restart the ramp.
+- **Version / status:** `CMD_READ_VERSION` (firmware 2.2.0, protocol 2) and
+  a one-frame `CMD_READ_STATUS`.
+- **Discovery:** fixed ID `0x6A0` accepts only `CMD_SET_CAN_ID` /
+  `CMD_SET_POLARITY` and answers on `0x6B0` / `0x6C0`.
 
-The hold strategy is also selectable over CAN with **`CMD_SET_HOLD_MODE`
-(0x01F6)** — `data[7]` = `0` bang-bang / nonzero PID, PROCESSED `param`
-echoes the resulting mode (`0`/`1`). Same effect and next-`run` caveat as
-serial `hold_bangbang`/`hold_pid`. Unlike the two commands above it is
-honored on the unit's own `cfg.canId` **only**, not the `0x700` broadcast
-ID.
+Not compatible with protocol v1 hosts. Update `beluga_machine/peltier/`
+and `tools/gui/peltier_gui.py` together with the firmware. Full frame
+layout, every command and examples: [COMMANDS.md](COMMANDS.md#can-protocol-v2-firmware-210).
 
-Like the serial commands, all of these are RAM-only — send `save` over
-serial (or reboot to flash via serial) to persist; there is currently no
-CAN command to persist to flash (deliberate — flash writes stay an
-explicit, deliberate serial action).
+All CAN settings are RAM-only. Send `save` over serial to persist; there
+is no CAN command that writes flash (deliberate: flash writes stay an
+explicit serial action).

@@ -24,6 +24,18 @@ void loadConfig() {
     EEPROM.commit();
     Console.println("Config: no saved config found, using defaults");
   }
+  // Unit IDs live in 0x6A1-0x6A4 since 2.2.0. A saved 2.1.0 ID
+  // (0x701-0x704) maps across (0x701 -> 0x6A1, 0x702 -> 0x6A2); anything
+  // else falls back to the default. RAM only; `save` makes it permanent.
+  if (!canUnitIdValid(cfg.canId)) {
+    uint32_t migrated = canMigrateLegacyId(cfg.canId);
+    uint32_t newId    = migrated ? migrated : DEFAULT_CAN_ID;
+    Console.print("Config: saved CAN ID 0x"); Console.print(cfg.canId, HEX);
+    Console.print(migrated ? " (2.1.0 ID) -> mapped to 0x" : " is outside 0x6A1-0x6A4 -> using 0x");
+    Console.print(newId, HEX);
+    Console.println(" (RAM only, 'save' to keep)");
+    cfg.canId = newId;
+  }
 }
 
 void saveConfig() {

@@ -15,8 +15,10 @@
  *   COOL → Q1_IN=PWM, Q2_IN=0 (or swapped, if cfg.polarityInverted)
  *   HEAT → Q1_IN=0,   Q2_IN=PWM
  *
- * CAN: runtime-configurable ID (default 0x701) + fixed discovery ID 0x700,
- *      500kbps, 8-byte frames
+ * CAN: runtime-configurable unit ID 0x6A1-0x6A4 (default 0x6A1) + fixed
+ *      discovery ID 0x6A0, 500kbps, 8-byte frames. Replies: ACK on ID+0x10,
+ *      PROCESSED / TARGET_REACHED event / heartbeat on ID+0x20 (protocol v2,
+ *      can_protocol.h)
  * Serial: 115200 baud on USB and, identically, UART0 (TX=GP0, RX=GP1)
  * PID gains: runtime-tunable (cfg.kp/ki/kd), default Kp=30 Ki=1.0 Kd=0,
  *      or derived via relay-feedback autotune (see control.cpp)
@@ -34,6 +36,7 @@
 #include "state.h"
 #include "storage.h"
 #include "bridge.h"
+#include "fans.h"
 #include "control.h"
 #include "can_bus.h"
 #include "serial_cmd.h"
@@ -53,21 +56,26 @@ void setup() {
   pinMode(Q1_IN,        OUTPUT);
   pinMode(Q2_INH,       OUTPUT);
   pinMode(Q2_IN,        OUTPUT);
-  pinMode(FAN_PIN,      OUTPUT);
+  fansInit();
   pinMode(LED_BLUE,     OUTPUT);
   pinMode(LED_RED,      OUTPUT);
   pinMode(CAN_STBY_PIN, OUTPUT);
 
   digitalWrite(CAN_STBY_PIN, LOW);
   digitalWrite(LED_RED,      HIGH);
-  digitalWrite(FAN_PIN,      HIGH);
   fanState = true;
+  setFans(true);
 
   analogReadResolution(12);
   disableBridge();
   canInit();
 
-  Console.println("=== Peltier Full Controller ===");
+  Console.print("=== Peltier Full Controller  fw ");
+  Console.print(FW_VERSION_MAJOR); Console.print(".");
+  Console.print(FW_VERSION_MINOR); Console.print(".");
+  Console.print(FW_VERSION_PATCH);
+  Console.print("  CAN protocol v"); Console.print(CAN_PROTOCOL_VERSION);
+  Console.println(" ===");
   Console.print("PID: Kp="); Console.print(cfg.kp, 3);
   Console.print(" Ki="); Console.print(cfg.ki, 3);
   Console.print(" Kd="); Console.println(cfg.kd, 3);
@@ -81,14 +89,18 @@ void setup() {
     Console.print(PID_ENGAGE_OFFSET, 1); Console.println("C from target");
   }
   Console.println("Serial: run <C> | heat <C> | stop | temp <C> | fan_on | fan_off | fan_auto | status");
-  Console.println("Config:  can_id <id> | invert_on | invert_off | save | config");
+  Console.println("Config:  can_id <0x6A1-0x6A4> | invert_on | invert_off | save | config | version");
+  Console.println("CAN:     reached_band <C> | can_stats | can_debug_on | can_debug_off | heartbeat_on | heartbeat_off");
   Console.println("Tuning:  autotune cool <C> | autotune heat <C> | adapt_on | adapt_off | adapt_reset | hold_bangbang | hold_pid");
   Console.println("Manual gains: kp <val> | ki <val> | kd <val> | band <val> | pid_default");
   Console.print("CAN ID: 0x"); Console.print(cfg.canId, HEX);
-  Console.print("  Bitrate: 500kbps  Polarity: ");
+  Console.print(" (ACK 0x"); Console.print(canAckId(cfg.canId), HEX);
+  Console.print(", response 0x"); Console.print(canRspId(cfg.canId), HEX);
+  Console.print(")  Bitrate: 500kbps  Polarity: ");
   Console.println(cfg.polarityInverted ? "INVERTED" : "NORMAL");
   Console.print("CAN discovery ID (always listening, config-only): 0x");
   Console.println(CAN_ID_BROADCAST, HEX);
+  Console.print("Target-reached band: "); Console.print(reachedBand, 1); Console.println("C");
 }
 
 // ============================================================
@@ -96,7 +108,7 @@ void setup() {
 // ============================================================
 void loop() {
   checkSerial();
-  handleCANMessage();
+  canService();
 
   // Raw reads are noisy (~0.3-0.5 C); every control loop and report reads
   // the smoothed value. A bad read (-999) passes through emaFilter() so the
@@ -111,21 +123,24 @@ void loop() {
   updateBangBangHold();
   updateAutotune();
 
+  if (updateReached()) {
+    Console.print("TARGET REACHED run="); Console.print(runId);
+    Console.print(" T="); Console.print(tempPeltier, 1);
+    Console.print("C target="); Console.print(targetTemp, 1); Console.println("C");
+    canSendTargetReached();
+  }
+
   if (!fanManual) {
     fanState = (state != IDLE);
-    digitalWrite(FAN_PIN, fanState ? HIGH : LOW);
+    setFans(fanState);
   }
+  updateFans();
 
   digitalWrite(LED_BLUE, state != IDLE);
 
-  if (millis() - lastHeartbeat > 1000) {
+  if (canHeartbeatOn && millis() - lastHeartbeat > 1000) {
     lastHeartbeat = millis();
     sendHeartbeat();
-  }
-
-  if (canErrorFlag) {
-    canErrorFlag = false;
-    Console.println("CAN ERROR");
   }
 
   if (millis() - lastPrint >= 1000) {

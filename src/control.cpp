@@ -3,6 +3,7 @@
 #include "config.h"
 #include "state.h"
 #include "bridge.h"
+#include "fans.h"
 #include "autotune_math.h"
 #include "adaptive.h"
 #include <Arduino.h>
@@ -13,9 +14,22 @@
 
 // Bang-bang ON-phase overshoot tracking (see updateBangBangHold below).
 static bool  bbInOnPhase    = false;
+// True while a run has been requested but the fans are still soft-starting;
+// updateRamp() releases the Peltier once fansReady().
+static bool  peltierHeld    = false;
 static float bbPhaseExtreme = 0.0f;
 
+// A new target "epoch": clears the reached latch and gives the run a new id,
+// so a TARGET_REACHED for the previous target can't satisfy the host's wait
+// for this one. runId skips 0 on wrap (0 = nothing started since boot).
+static void newRunEpoch() {
+  reached.reset();
+  inBandNow = false;
+  runId = (runId == 255) ? 1 : (uint8_t)(runId + 1);
+}
+
 void startRun(float target, Mode mode) {
+  newRunEpoch();
   targetTemp  = target;
   currentMode = mode;
 
@@ -28,16 +42,61 @@ void startRun(float target, Mode mode) {
   state        = RAMPING;
   lastRampTick = millis();
 
-  applyPWM(PWM_START);
+  // Fans first (sequenced soft start), Peltier only once they are up.
+  if (!fanManual) { fanState = true; setFans(true); }
+  if (fansReady()) {
+    peltierHeld = false;
+    applyPWM(PWM_START);
+  } else {
+    peltierHeld = true;
+    Console.println("Fans soft-starting -> Peltier waits");
+  }
 
   Console.print("RAMP start -> target=");
   Console.print(targetTemp, 1);
   Console.print("C mode=");
+  Console.print(modeName(currentMode));
+  Console.print(" run=");
+  Console.println(runId);
+}
+
+void retarget(float target) {
+  newRunEpoch();
+  targetTemp   = target;
+  pidIntegral  = 0.0f;
+  pidDerivFilt = 0.0f;
+  pidLastError = tempPeltier - targetTemp;   // avoid a derivative kick on the step
+  Console.print("Target -> "); Console.print(targetTemp, 1);
+  Console.print("C run="); Console.println(runId);
+}
+
+bool updateReached() {
+  if (!isRunState(state)) { inBandNow = false; return false; }
+  inBandNow = inReachedBand(currentMode == HEAT, tempPeltier, targetTemp, reachedBand);
+  return reached.update(inBandNow, millis(), REACHED_DWELL_MS);
+}
+
+void startManual(int pwm, Mode mode) {
+  newRunEpoch();
+  currentMode = mode;
+  peltierHeld = false;
+  disableBridge();
+  delay(20);
+  pidIntegral = 0.0f;
+  bbInOnPhase = false;
+  state       = MANUAL;
+  applyPWM(pwm);
+  Console.print("MANUAL drive -> PWM=");
+  Console.print(currentPWM);
+  Console.print("/255 mode=");
   Console.println(modeName(currentMode));
 }
 
 void stopRun() {
   state = IDLE;
+  reached.reset();
+  inBandNow   = false;
+  peltierHeld = false;
   disableBridge();
   pidIntegral = 0.0f;
   Console.println("STOPPED");
@@ -73,7 +132,7 @@ int computePID() {
   // NOT push an already-railed output further into the rail. This is what
   // stops a wound-up loop from holding full power long past the setpoint.
   float provisional = cfg.kp * error + cfg.ki * pidIntegral + cfg.kd * pidDerivFilt;
-  bool railedHigh = (provisional >= PWM_MAX_VAL) && (error > 0.0f);
+  bool railedHigh = (provisional >= pwmMax) && (error > 0.0f);
   bool railedLow  = (provisional <= 0.0f)        && (error < 0.0f);
   if (!railedHigh && !railedLow) {
     // Clamp the integrator by how much PWM its term may command, so a small
@@ -83,13 +142,13 @@ int computePID() {
   }
 
   float out = cfg.kp * error + cfg.ki * pidIntegral + cfg.kd * pidDerivFilt;
-  return (int)constrain(out, 0, PWM_MAX_VAL);
+  return (int)constrain(out, 0, pwmMax);
 }
 
 // ============================================================
 // RAMP UPDATE
 // ------------------------------------------------------------
-// Climbs PWM to PWM_MAX_VAL. Once at max PWM, it no longer immediately
+// Climbs PWM to pwmMax. Once at max PWM, it no longer immediately
 // hands off to the hold phase — it HOLDS full power until the temperature
 // is within PID_ENGAGE_OFFSET degrees of target (approaching from the
 // correct side) or the target is crossed, THEN engages the hold phase.
@@ -99,8 +158,16 @@ int computePID() {
 void updateRamp() {
   if (state != RAMPING) return;
 
+  if (peltierHeld) {
+    if (!fansReady()) return;
+    peltierHeld  = false;
+    lastRampTick = millis();
+    applyPWM(PWM_START);
+    Console.println("Fans up -> Peltier ramp start");
+  }
+
   // Only evaluate the "at target" condition once we're at full PWM
-  if (currentPWM >= PWM_MAX_VAL) {
+  if (currentPWM >= pwmMax) {
     bool tempValid = (tempPeltier > -500.0f);  // guard against -999 bad read
     if (!tempValid) return;
 
@@ -125,13 +192,22 @@ void updateRamp() {
       // PID engage-near-target behavior
       if (err <= PID_ENGAGE_OFFSET) {
         resetPID();
+        // Bumpless hand-off: preload the integrator so the first PID output
+        // equals the PWM we were already driving. Starting it at zero made the
+        // output collapse (255 -> ~55), the temperature rebound several
+        // degrees, and the loop then spent a minute winding back up.
+        if (cfg.ki > 1e-6f) {
+          float iMax = PID_I_TERM_LIMIT / cfg.ki;
+          pidIntegral = constrain((currentPWM - cfg.kp * err) / cfg.ki, -iMax, iMax);
+        }
+        pidLastError = err;
         lastPIDTick = millis();
         state = PID_HOLD;
         Console.print("Near target (");
         Console.print(tempPeltier, 1);
         Console.println("C) -> PID engaged");
       }
-      // else: stay in RAMPING, holding PWM_MAX_VAL
+      // else: stay in RAMPING, holding pwmMax
       return;
     }
   }
@@ -142,8 +218,8 @@ void updateRamp() {
   lastRampTick = millis();
   int next = currentPWM + PWM_RAMP_STEP;
 
-  if (next >= PWM_MAX_VAL) {
-    applyPWM(PWM_MAX_VAL);
+  if (next >= pwmMax) {
+    applyPWM(pwmMax);
     Console.println("Ramp at full PWM -> holding until target reached");
   } else {
     applyPWM(next);
@@ -180,7 +256,7 @@ void updateBangBangHold() {
 
   if (currentMode == COOL) {
     if (currentPWM == 0 && tempPeltier >= targetTemp + half) {
-      applyPWM(PWM_MAX_VAL);
+      applyPWM(pwmMax);
       bbInOnPhase    = true;
       bbPhaseExtreme = tempPeltier;
       Console.print("Bang-bang: temp "); Console.print(tempPeltier, 1);
@@ -207,7 +283,7 @@ void updateBangBangHold() {
     }
   } else { // HEAT
     if (currentPWM == 0 && tempPeltier <= targetTemp - half) {
-      applyPWM(PWM_MAX_VAL);
+      applyPWM(pwmMax);
       bbInOnPhase    = true;
       bbPhaseExtreme = tempPeltier;
       Console.print("Bang-bang: temp "); Console.print(tempPeltier, 1);
@@ -252,7 +328,7 @@ void updatePIDHold() {
 // ============================================================
 // PID AUTOTUNE — relay-feedback (Astrom-Hagglund)
 // ------------------------------------------------------------
-// Drives a 0/PWM_MAX_VAL relay around the target (small AUTOTUNE_NOISE_BAND
+// Drives a 0/pwmMax relay around the target (small AUTOTUNE_NOISE_BAND
 // deadband to stop ADC jitter from chattering it). Each time the relay
 // switches OFF->ON, one full oscillation period has completed: its
 // duration and the temperature swing (peak-to-peak/2) seen during it are
@@ -290,7 +366,7 @@ static void finalizeAutotune() {
     return;
   }
 
-  PIDGains gains = znFromRelay(PWM_MAX_VAL / 2.0f, avgAmp, avgPeriodS);
+  PIDGains gains = znFromRelay(pwmMax / 2.0f, avgAmp, avgPeriodS);
   if (gains.kp <= 0.0f) {
     Console.println("AUTOTUNE failed: could not compute valid gains");
     return;
@@ -320,6 +396,7 @@ static void finalizeAutotune() {
 }
 
 void startAutotune(float target, Mode mode) {
+  newRunEpoch();
   targetTemp  = target;
   currentMode = mode;
 
@@ -336,6 +413,9 @@ void startAutotune(float target, Mode mode) {
   atAmpSum          = 0.0f;
   atPeriodMax       = tempPeltier;
   atPeriodMin       = tempPeltier;
+
+  peltierHeld = false;
+  if (!fanManual) { fanState = true; setFans(true); }
 
   Console.print("AUTOTUNE start -> target=");
   Console.print(targetTemp, 1);
@@ -354,6 +434,7 @@ void updateAutotune() {
     return;
   }
 
+  if (!fansReady()) return;              // fans still soft-starting, relay stays off
   if (!(tempPeltier > -500.0f)) return;  // bad sensor read, hold last output
 
   if (tempPeltier > atPeriodMax) atPeriodMax = tempPeltier;
@@ -365,7 +446,7 @@ void updateAutotune() {
 
   if (wantOn != atRelayOn) {
     atRelayOn = wantOn;
-    applyPWM(atRelayOn ? PWM_MAX_VAL : 0);
+    applyPWM(atRelayOn ? pwmMax : 0);
 
     if (atRelayOn) {
       unsigned long now = millis();

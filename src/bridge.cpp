@@ -12,7 +12,7 @@ void disableBridge() {
 }
 
 void applyPWM(int pwm) {
-  currentPWM = constrain(pwm, 0, PWM_MAX_VAL);
+  currentPWM = constrain(pwm, 0, pwmMax);
   digitalWrite(Q1_INH, HIGH);
   digitalWrite(Q2_INH, HIGH);
 

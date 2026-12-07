@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-enum State { IDLE, RAMPING, PID_HOLD, BANG_HOLD, AUTOTUNE };
+enum State { IDLE, RAMPING, PID_HOLD, BANG_HOLD, AUTOTUNE, MANUAL };
 enum Mode  { COOL = 0, HEAT = 1 };
 
 struct Config {
@@ -33,8 +33,15 @@ inline const char* stateName(State s) {
     case BANG_HOLD: return "BANG";
     case PID_HOLD:  return "PID";
     case AUTOTUNE:  return "AUTO";
+    case MANUAL:    return "MAN";
   }
   return "?";
+}
+
+// A closed-loop run toward a target (what cool/heat start). AUTOTUNE and
+// MANUAL drive the bridge too, but have no "reached" target.
+inline bool isRunState(State s) {
+  return s == RAMPING || s == PID_HOLD || s == BANG_HOLD;
 }
 
 inline const char* modeName(Mode m) {
