@@ -42,7 +42,15 @@ When a run reaches its target the firmware prints
 |---|---|
 | `fan_on` | Force fan on, disables auto mode |
 | `fan_off` | Force fan off, disables auto mode |
-| `fan_auto` | Fan follows FSM state (on whenever not `IDLE`) — default |
+| `fan_auto` | Automatic fan (default): on during a run, then kept on after it (cool-down, fw 2.3.0+) |
+
+**Cool-down (fw 2.3.0+, auto mode only).** After a run stops, the fans keep running until the
+stored hot-side heat is gone, so it cannot flow back into the plate and push it above room
+temperature. Room reference = plate temperature at run start, clamped 18-26 C. The fans turn off
+when plate <= room + 1 C and board <= room + 4 C, or when board - plate <= 2.5 C (after at least
+2 min), or after 30 min at most. While idle with the fans off, if the plate climbs above room + 2 C
+while the board is more than 3 C hotter than the plate, the fans come back on (same rules).
+Serial shows `Fan:ON(cool-down)`; CAN status flag `0x20`. A manual `fan_on` / `fan_off` overrides it.
 
 ### Device config (CAN ID / polarity)
 
@@ -259,7 +267,7 @@ command that writes flash; send `save` over serial to keep changes.
 | Byte | Meaning |
 |---|---|
 | 3 | FSM state: `0` IDLE, `1` RAMPING, `2` PID_HOLD, `3` BANG_HOLD, `4` AUTOTUNE, `5` MANUAL |
-| 4 | flags: `0x01` reached (latched for this run), `0x02` in band now, `0x04` HEAT mode, `0x08` fan on, `0x10` fan manual |
+| 4 | flags: `0x01` reached (latched for this run), `0x02` in band now, `0x04` HEAT mode, `0x08` fan on, `0x10` fan manual, `0x20` fan cool-down after a run (fw 2.3.0+) |
 | 5 | runId |
 | 6 | target degC (`0xFF` while not running) |
 | 7 | Peltier temperature degC (`0xFF` invalid) |

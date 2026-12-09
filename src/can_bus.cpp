@@ -154,6 +154,7 @@ static uint8_t statusFlags() {
   if (currentMode == HEAT) f |= STATUS_FLAG_HEAT;
   if (fanState)            f |= STATUS_FLAG_FAN_ON;
   if (fanManual)           f |= STATUS_FLAG_FAN_MANUAL;
+  if (fanCooldown.active && !fanManual) f |= STATUS_FLAG_FAN_COOLDOWN;
   return f;
 }
 

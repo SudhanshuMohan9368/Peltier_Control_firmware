@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "types.h"
 #include "reached_math.h"
+#include "fan_cooldown.h"
 
 // Shared runtime state — FSM, temperatures, PID, fan, and the persistent
 // config struct. CAN-transport-specific globals live in can_bus.h instead.
@@ -26,6 +27,7 @@ extern unsigned long lastPrint;
 
 extern bool fanManual;
 extern bool fanState;
+extern FanCooldown fanCooldown;   // auto-mode fan run-on after a run + idle watch (fan_cooldown.h)
 
 // Target-reached tracking (see reached_math.h / updateReached()).
 // runId identifies the current target: it changes on every new run, new

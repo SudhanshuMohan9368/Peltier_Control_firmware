@@ -8,6 +8,7 @@
 #include "adaptive.h"
 #include "can_protocol.h"
 #include "reached_math.h"
+#include "fan_cooldown.h"
 
 void setUp() {}
 void tearDown() {}
@@ -229,6 +230,99 @@ void test_reached_survives_millis_wrap() {
   TEST_ASSERT_TRUE(d.update(true, 0x00000800UL, 2000));    // 2304 ms later
 }
 
+// ---- fan cool-down (fan_cooldown.h) -----------------------------------------
+static const unsigned long S = 1000UL;   // 1 s
+
+void test_fan_on_during_run_and_room_reference_captured() {
+  FanCooldown fc;
+  TEST_ASSERT_TRUE(fc.update(true, 22.0f, 23.0f, 0));          // AC room 22 C
+  TEST_ASSERT_EQUAL_FLOAT(22.0f, fc.ambientRef);
+  TEST_ASSERT_TRUE(fc.update(true, 8.0f, 50.0f, 60 * S));      // still on mid-run
+  TEST_ASSERT_EQUAL_FLOAT(22.0f, fc.ambientRef);               // captured once, at start
+}
+
+void test_fan_room_reference_clamped() {
+  FanCooldown a; a.update(true, 34.0f, 38.0f, 0);              // plate still warm from last run
+  TEST_ASSERT_EQUAL_FLOAT(FC_AMBIENT_MAX_C, a.ambientRef);
+  FanCooldown b; b.update(true, 12.0f, 20.0f, 0);              // plate still cold
+  TEST_ASSERT_EQUAL_FLOAT(FC_AMBIENT_MIN_C, b.ambientRef);
+  FanCooldown c; c.update(true, -999.0f, 25.0f, 0);            // bad read
+  TEST_ASSERT_EQUAL_FLOAT(FC_AMBIENT_MAX_C, c.ambientRef);
+}
+
+void test_fan_stays_on_after_stop_until_heat_gone() {
+  // Shape of the 2026-12-09 Beluga data, fans kept on after the stop.
+  FanCooldown fc;
+  fc.update(true, 26.0f, 26.0f, 0);
+  fc.update(true, 8.0f, 52.0f, 300 * S);
+  TEST_ASSERT_TRUE(fc.update(false, 8.0f, 52.0f, 301 * S));    // stop -> keep fans on
+  TEST_ASSERT_TRUE(fc.lastEvent == FanCooldownEvent::Started);
+  TEST_ASSERT_TRUE(fc.update(false, 22.0f, 36.0f, 450 * S));   // plate passes room, board hot: stay on
+  TEST_ASSERT_TRUE(fc.update(false, 26.0f, 33.0f, 600 * S));   // plate at room, board still 7 C over
+  TEST_ASSERT_FALSE(fc.update(false, 27.0f, 29.0f, 900 * S));  // heat gone -> off
+  TEST_ASSERT_TRUE(fc.lastEvent == FanCooldownEvent::Ended);
+  TEST_ASSERT_FALSE(fc.update(false, 27.0f, 28.0f, 960 * S));  // stays off at rest
+}
+
+void test_fan_off_in_ac_room_at_lower_temperature() {
+  FanCooldown fc;
+  fc.update(true, 22.0f, 22.0f, 0);
+  fc.update(false, 8.0f, 45.0f, 300 * S);
+  TEST_ASSERT_TRUE(fc.update(false, 23.5f, 27.0f, 500 * S));   // board 27 > 22+4: still on
+  TEST_ASSERT_FALSE(fc.update(false, 23.0f, 25.5f, 700 * S));  // within margins -> off
+}
+
+void test_fan_off_by_equilibrium_in_warm_room() {
+  // Room 30 C: plate never gets to 26, but once the board has caught up
+  // with the plate the stored heat is gone.
+  FanCooldown fc;
+  fc.update(true, 30.0f, 30.0f, 0);                            // ref clamped to 26
+  fc.update(false, 10.0f, 50.0f, 300 * S);
+  TEST_ASSERT_TRUE(fc.update(false, 30.0f, 31.0f, 360 * S));   // equal, but < 2 min: still on
+  TEST_ASSERT_FALSE(fc.update(false, 30.0f, 31.0f, 300 * S + FC_EQUAL_MIN_MS));
+}
+
+void test_fan_cooldown_time_limit() {
+  FanCooldown fc;
+  fc.update(true, 26.0f, 26.0f, 0);
+  fc.update(false, 10.0f, 60.0f, 100 * S);
+  TEST_ASSERT_TRUE(fc.update(false, 35.0f, 60.0f, 100 * S + FC_MAX_MS - 1));
+  TEST_ASSERT_FALSE(fc.update(false, 35.0f, 60.0f, 100 * S + FC_MAX_MS));
+  FanCooldown bad;                                             // invalid readings: only the timer ends it
+  bad.update(true, 26.0f, 26.0f, 0);
+  bad.update(false, -999.0f, -999.0f, 10 * S);
+  TEST_ASSERT_TRUE(bad.update(false, -999.0f, -999.0f, 10 * S + FC_MAX_MS - 1));
+  TEST_ASSERT_FALSE(bad.update(false, -999.0f, -999.0f, 10 * S + FC_MAX_MS));
+}
+
+void test_fan_idle_watch_wakes_when_plate_climbs_from_hot_side() {
+  FanCooldown fc;
+  fc.update(true, 26.0f, 26.0f, 0);
+  fc.update(false, 8.0f, 54.0f, 300 * S);
+  fc.update(false, 26.5f, 29.0f, 900 * S);                     // ended
+  TEST_ASSERT_FALSE(fc.active);
+  TEST_ASSERT_FALSE(fc.update(false, 27.5f, 29.0f, 960 * S));  // +1.5 C: not yet
+  TEST_ASSERT_TRUE(fc.update(false, 28.5f, 33.0f, 1000 * S));  // > ref+2 and board hotter -> fans on
+  TEST_ASSERT_TRUE(fc.lastEvent == FanCooldownEvent::Woke);
+}
+
+void test_fan_idle_watch_ignores_warm_room_without_hot_side() {
+  FanCooldown fc;                                              // boot: ref 26
+  TEST_ASSERT_FALSE(fc.update(false, 30.0f, 31.0f, 0));        // room is just warm: no wake
+  TEST_ASSERT_FALSE(fc.update(false, -999.0f, 50.0f, S));      // bad plate read: no wake
+}
+
+void test_fan_new_run_cancels_cooldown() {
+  FanCooldown fc;
+  fc.update(true, 26.0f, 26.0f, 0);
+  fc.update(false, 8.0f, 50.0f, 300 * S);
+  TEST_ASSERT_TRUE(fc.active);
+  TEST_ASSERT_TRUE(fc.update(true, 12.0f, 45.0f, 320 * S));    // new run: fans on, not a cool-down
+  TEST_ASSERT_FALSE(fc.active);
+  TEST_ASSERT_EQUAL_FLOAT(FC_AMBIENT_MIN_C, fc.ambientRef);
+}
+
+
 int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_ntc_at_r_nominal_reads_25c);
@@ -258,5 +352,14 @@ int main(int argc, char **argv) {
   RUN_TEST(test_reached_restarts_dwell_when_leaving_band);
   RUN_TEST(test_reached_fires_once_and_latches);
   RUN_TEST(test_reached_survives_millis_wrap);
+  RUN_TEST(test_fan_on_during_run_and_room_reference_captured);
+  RUN_TEST(test_fan_room_reference_clamped);
+  RUN_TEST(test_fan_stays_on_after_stop_until_heat_gone);
+  RUN_TEST(test_fan_off_in_ac_room_at_lower_temperature);
+  RUN_TEST(test_fan_off_by_equilibrium_in_warm_room);
+  RUN_TEST(test_fan_cooldown_time_limit);
+  RUN_TEST(test_fan_idle_watch_wakes_when_plate_climbs_from_hot_side);
+  RUN_TEST(test_fan_idle_watch_ignores_warm_room_without_hot_side);
+  RUN_TEST(test_fan_new_run_cancels_cooldown);
   return UNITY_END();
 }

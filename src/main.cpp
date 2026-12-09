@@ -130,8 +130,26 @@ void loop() {
     canSendTargetReached();
   }
 
+  // Auto fan: on during a run, kept on after it until the hot-side heat is
+  // gone, and switched on again if the idle plate warms from stored heat
+  // (fan_cooldown.h). Always evaluated so the room reference and run edges
+  // are tracked even while a manual fan command is in force.
+  bool wantFans = fanCooldown.update(state != IDLE, tempPeltier, tempBoard, millis());
+  switch (fanCooldown.lastEvent) {
+    case FanCooldownEvent::Started:
+      Console.print("Fan cool-down: fans stay on until plate <= ");
+      Console.print(fanCooldown.ambientRef + FC_PLATE_MARGIN_C, 1);
+      Console.println("C and hot side cooled"); break;
+    case FanCooldownEvent::Ended:
+      Console.print("Fan cool-down done: P="); Console.print(tempPeltier, 1);
+      Console.print("C B="); Console.print(tempBoard, 1); Console.println("C -> fans off"); break;
+    case FanCooldownEvent::Woke:
+      Console.print("Plate warming from hot side (P="); Console.print(tempPeltier, 1);
+      Console.print("C B="); Console.print(tempBoard, 1); Console.println("C) -> fans on"); break;
+    default: break;
+  }
   if (!fanManual) {
-    fanState = (state != IDLE);
+    fanState = wantFans;
     setFans(fanState);
   }
   updateFans();
@@ -150,6 +168,6 @@ void loop() {
     Console.print(" P:");   Console.print(tempPeltier, 1);
     Console.print("C B:");  Console.print(tempBoard, 1);
     Console.print("C T:");  Console.print(state != IDLE ? String(targetTemp, 1) : "--");
-    Console.print("C Fan:"); Console.println(fanState ? "ON" : "OFF");
+    Console.print("C Fan:"); Console.println(fanState ? ((fanCooldown.active && !fanManual) ? "ON(cool-down)" : "ON") : "OFF");
   }
 }

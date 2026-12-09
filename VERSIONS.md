@@ -4,6 +4,7 @@ The repo root is the current production firmware. Older versions are kept in fol
 
 | Version | Where | Tag | Notes |
 |---|---|---|---|
+| 2.3.0 (branch `feature/fan-cooldown`, not yet on main) | branch | - | 2.2.0 + fan cool-down: fans keep running after a run until the hot-side heat is gone, and restart if the idle plate warms from stored heat. Status flag 0x20. Build: `dist/firmware_NEW_board_2.3.0_fan_cooldown.uf2`. |
 | **2.2.0 (production, Beluga)** | repo root | `v2.2.0` | CAN protocol v2, Beluga IDs 0x6A1-0x6A4 (ACK +0x10, response +0x20, discovery 0x6A0). 2.1.0 IDs 0x701-0x704 move to 0x6A1-0x6A4 automatically at boot. |
 | 2.1.0 | history | - | Same protocol on IDs 0x701-0x70F. Use `tools/gui/peltier_gui.py` for these boards. |
 | v2 baseline (2026-10-16) | history | `v2-baseline` | CAN reply fix, UART console, SWD debug env, CAN-capable GUI. |

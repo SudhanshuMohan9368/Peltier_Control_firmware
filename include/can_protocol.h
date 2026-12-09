@@ -13,7 +13,7 @@
 // v2 = separate ACK / RESPONSE IDs, events, status, version.
 // 2.2.0 = same frame format (protocol 2), IDs moved to the Beluga 0x6Ax block.
 constexpr uint8_t FW_VERSION_MAJOR     = 2;
-constexpr uint8_t FW_VERSION_MINOR     = 2;
+constexpr uint8_t FW_VERSION_MINOR     = 3;
 constexpr uint8_t FW_VERSION_PATCH     = 0;
 constexpr uint8_t CAN_PROTOCOL_VERSION = 2;
 
@@ -103,6 +103,7 @@ constexpr uint8_t STATUS_FLAG_IN_BAND    = 0x02;  // temperature inside the reac
 constexpr uint8_t STATUS_FLAG_HEAT       = 0x04;  // mode HEAT (clear = COOL)
 constexpr uint8_t STATUS_FLAG_FAN_ON     = 0x08;
 constexpr uint8_t STATUS_FLAG_FAN_MANUAL = 0x10;
+constexpr uint8_t STATUS_FLAG_FAN_COOLDOWN = 0x20;  // fw 2.3.0+: idle, fans running on to clear hot-side heat
 
 // ---- Run target limits ------------------------------------------------------
 // The CAN byte is unsigned, so CAN targets are 0..RUN_TARGET_MAX_C. Serial

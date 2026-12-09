@@ -21,6 +21,7 @@ unsigned long lastPrint    = 0;
 
 bool fanManual = false;
 bool fanState  = false;
+FanCooldown fanCooldown;
 
 uint8_t         runId       = 0;
 float           reachedBand = DEFAULT_REACHED_BAND_C;
