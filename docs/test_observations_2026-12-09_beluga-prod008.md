@@ -13,7 +13,7 @@ firmware 2.3.0 fixes it. Three tests on the same machine on the same day.
   both boards reported IDLE with the H-bridge off during every warm-up.
 - Firmware 2.3.0 keeps the fans running after a run until the hot side has cooled
   (13-15 min on this machine), then switches them off by itself. The plates
-  then held at 28-29 C for 48+ min instead of 34 C.
+  then held at 28-29 C for 80+ min (last reading 12:31) instead of 34 C.
 - Side finding: on a warm heatsink, Peltier 0 stalled at 9-11 C at full PWM.
 
 ## Setup
@@ -89,6 +89,8 @@ command was sent at any point. `cd` = status flag 0x20 (cool-down active).
 | 11:29:57 | 29 | 31 | off | 28 | 31 | off |
 | 11:59:55 | 29 | 30 | off | 28 | 30 | off |
 | 12:05:35 | 29 | 30 | off | 28 | 30 | off |
+| 12:16:46 | 29 | 29 | off | 28 | 30 | off |
+| 12:31:15 | 29 | 29 | off | 28 | 29 | off |
 
 - Fan ran after Peltier off: P0 about 13 min, P1 about 15.5 min, then switched
   off by the firmware.
@@ -98,7 +100,7 @@ command was sent at any point. `cd` = status flag 0x20 (cool-down active).
 - No idle re-wake was needed: the board stayed within 3 C of the plate.
 - The Pi rebooted at 11:41:32 (not triggered by the test; the boards restarted
   too), so the detailed log from 11:30 to 11:41 was lost. Readings at 11:59 and
-  12:05 were taken by hand.
+  12:05, 12:16 and 12:31 were taken by hand.
 
 ## Comparison (time after Peltier off)
 
@@ -112,6 +114,7 @@ command was sent at any point. `cd` = status flag 0x20 (cool-down active).
 | ~15 min | 26-27 | 34 | 28 |
 | ~22 min | 26-27 steady | 34 steady | 28 |
 | ~48 min | - | - | 28-29 steady |
+| ~80 min | - | - | 28-29 steady (board 29) |
 
 Board (hot side): at stop 47-52 / 54-56 / 52-54 C; steady 28 / 36 / 30 C.
 

@@ -67,7 +67,7 @@ Fan cool-down hardware test PASSED (details in `docs/test_observations_...md`):
 - fw 2.2.0 with fans stopping at PELTIER_OFF: plate 8 C -> 34 C (hot side
   heat flowing back). Not a leak.
 - fw 2.3.0: fans ran 13 min (P0) / 15.5 min (P1) after PELTIER_OFF, turned off
-  by themselves; plates then held 28-29 C for 48+ min.
+  by themselves; plates then held 28-29 C for 80+ min (checked until 12:31, board settled to 29 C).
 
 ## Open items (next work)
 
